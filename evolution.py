@@ -256,6 +256,19 @@ def run():
     irradiation = config['boundary_condition'].getboolean('irradiation')
     y_atm_fixed = config['boundary_condition'].getboolean('y_atm_fixed')
     z_atm_fixed = config['boundary_condition'].getboolean('z_atm_fixed')
+    # [aflepb-tc26 port] entropy convention and window of the match for the tc26 sheets (see parameters_default.ini)
+    atm_s_convert = config['boundary_condition'].getboolean('atm_s_convert', fallback=False)
+    atm_match_p_lo_bar = float(config['boundary_condition'].get('atm_match_p_lo_bar', 10))
+    atm_match_p_hi_bar = float(config['boundary_condition'].get('atm_match_p_hi_bar', 30))
+    atm_eos_table_dir = config['boundary_condition'].get('atm_eos_table_dir', 'atmospheres/coolTLusty_eos')
+    if atm_s_convert and BC_atm != 'tc26':
+        raise ValueError("atm_s_convert = True applies to bc_atm = tc26 only (aflepb-tc26 port).")
+    if BC_atm == 'tc26':
+        # the tc26 sheets' Z axis is the mass fraction Z = f c / (1 + f c) of a metallicity factor f
+        # (c = Z_sun / (1 - Z_sun), Z_sun = 0.017), the conversion the c26 loader uses for its axis
+        _fz_bc = float(config['boundary_condition']['Z_atm'])
+        _c_bc = const.Z_SOLAR_CHEN23 / (1.0 - const.Z_SOLAR_CHEN23)
+        Z_atm_bc = _fz_bc * _c_bc / (1.0 + _fz_bc * _c_bc)
     planet = config['boundary_condition']['planet']
     # Radius display unit for the verbose per-step readouts (constant for the
     # whole run): gas giants in R_Jup, everything else in R_Earth.
@@ -727,6 +740,19 @@ def run():
         np.savetxt(os.path.join(folder_name, 'Z1m.txt'), Z1m_arr, fmt='%.8e')
         np.savetxt(os.path.join(folder_name, 'Z2m.txt'), Z2m_arr, fmt='%.8e')
 
+    def _bc_sheet_entropy(p_now, temp_now, sel, Y_atm_now, Z_atm_now):
+        """[aflepb-tc26 port] atm_s_convert: the entropy the tc26 sheets expect for the interior's match state.
+
+        `sel` is the boolean window mask the caller averaged over, or None when the caller fell back
+        to the surface cell (no cell inside the window); the same cells are converted, so the only
+        change is the entropy function: the sheets' own coolTLUSTY CMS19 + HG23 H-He table at the sheet's
+        Y' instead of ORCHARD's mixture entropy.  Y' is Y_atm when fixed, Y / (1 - Z) otherwise."""
+        if sel is None:
+            sel = np.zeros(len(p_now), dtype=bool)
+            sel[0] = True
+        y_sheet = Y_atm_now if y_atm_fixed else Y_atm_now / (1.0 - Z_atm_now)
+        return float(np.mean(atm.sheet_entropy(np.log10(p_now[sel]), np.log10(temp_now[sel]), y_sheet)))
+
     def _atm_boundary_tint_teff(p_now, temp_now, Z_now, T_top_now,
                                 enforce_g75_planet=False):
         """Evaluate the atmosphere boundary condition -> (T_int, T_eff).
@@ -749,6 +775,10 @@ def run():
             return atm.get_tint_teff(S_atm, np.log10(g), Yprime)
         elif BC_atm == 'c26':
             return atm.get_tint_teff(S_atm, np.log10(g), Y_atm, Z_atm)
+        elif BC_atm == 'tc26':
+            # sheets at Y' = Y/(X + Y) of the H-He subsystem (Y_atm is that fraction when fixed) and Z mass fraction
+            _yp_bc = Y_atm if y_atm_fixed else Y_atm / (1.0 - Z_atm)
+            return atm.get_tint_teff(S_atm, np.log10(g), _yp_bc, Z_atm)
         elif BC_atm == 'm21':
             return atm.get_tint_teff(np.log10(g), t10_bar, Z_atm=Z_atm/const.Z_SOLAR_CHEN23)
         elif BC_atm == 'p20':
@@ -806,7 +836,16 @@ def run():
         T_eq=T_eq, bond_albedo=bond_albedo,
         rock_gray_kappa_ir=rock_gray_kappa_ir,
         rock_gray_p_match=rock_gray_p_match,
+        s_convert=atm_s_convert, eos_table_dir=atm_eos_table_dir,
+        tc26_sheet_dir=atm_bc.tc26_sheet_dir_from_bc(config['boundary_condition']),
+        tc26_interp=atm_bc.tc26_interp_from_bc(config['boundary_condition']),
+        **atm_bc.tc26_axes_from_bc(config['boundary_condition']),
+        tc26_hull_warn=atm_bc.tc26_hull_warn_from_bc(config['boundary_condition']),
     )
+    if atm_s_convert:
+        logger.info("atm_s_convert: the entropy handed to the %s sheets is the sheets' own (coolTLUSTY H-He table) "
+                    "entropy of the %g-%g bar window, tables from %s",
+                    BC_atm, atm_match_p_lo_bar, atm_match_p_hi_bar, atm_eos_table_dir)
 
     # ------------------ START EVOLUTION LOOP ---------------------------- #
     try:
@@ -1105,8 +1144,8 @@ def run():
                 t10_bar = t_p_interp(1e7)
                 t1000_bar = t_p_interp(990000000)
 
-                pbase1 = 10  # bars
-                pbase2 = 30  # bars
+                pbase1 = atm_match_p_lo_bar  # bars (default 10)
+                pbase2 = atm_match_p_hi_bar  # bars (default 30)
                 cond = ((p >= pbase1 * 1e6) & (p <= pbase2 * 1e6))
 
                 # atmosphere boundary condition expect single values for S, Y, Z at the atmosphere
@@ -1114,6 +1153,8 @@ def run():
                 S_atm = np.mean(S[cond]) if len(S[cond]) > 0 else S[0] 
                 Y_atm = np.mean(Y[cond]) if not y_atm_fixed else Y_atm_bc
                 Z_atm = np.mean(Z[cond]) if not z_atm_fixed else Z_atm_bc
+                if atm_s_convert:
+                    S_atm = _bc_sheet_entropy(p, temp, cond if len(S[cond]) > 0 else None, Y_atm, Z_atm)
 
                 # temp[0] matches the main loop's temp_new[0]. Passing the
                 # envelope-mantle boundary temperature here (as before
@@ -1155,7 +1196,7 @@ def run():
 
                 # BC description
                 _bc_names = {
-                    'c23': 'Chen+2023', 'c26': 'Chen+2026', 'f11': 'Fortney+2011',
+                    'c23': 'Chen+2023', 'c26': 'Chen+2026', 'tc26': 'tc26 (Tejada Arevalo & Claude 2026)', 'f11': 'Fortney+2011',
                     'f07': 'Fortney+2007', 'b97': 'Burrows+1997', 'g75': 'Graboske+1975',
                     'm21': 'Marley+2021', 'p20': 'Phillips+2020',
                     'bare': 'Bare (no atmosphere)', 'gray': 'Semi-gray (rock)',
@@ -1982,8 +2023,8 @@ def run():
                         continue
 
                     # 6) Set boundary condition from atmosphere
-                    pbase1 = 10  # bars
-                    pbase2 = 30  # bars
+                    pbase1 = atm_match_p_lo_bar  # bars (default 10)
+                    pbase2 = atm_match_p_hi_bar  # bars (default 30)
                     cond = ((p_new >= pbase1 * 1e6) & (p_new <= pbase2 * 1e6))
 
                     # YS: for very hot ICs, pressure at base of envelope never
@@ -1992,10 +2033,14 @@ def run():
                         S_atm = np.mean(S_new[cond])
                         Y_atm = np.mean(Y_new[cond]) if not y_atm_fixed else Y_atm_bc # fixed Y or varied Y for atm bc
                         Z_atm = np.mean(Z_new[cond]) if not z_atm_fixed else Z_atm_bc
+                        _bc_sel = cond
                     else:
                         S_atm = S_new[0]
                         Y_atm = Y_new[0] if not y_atm_fixed else Y_atm_bc
                         Z_atm = Z_new[0] if not z_atm_fixed else Z_atm_bc
+                        _bc_sel = None
+                    if atm_s_convert:
+                        S_atm = _bc_sheet_entropy(p_new, temp_new, _bc_sel, Y_atm, Z_atm)
 
                     t_p_interp = interp1d(p_new, temp_new, kind='linear', fill_value='extrapolate')
 

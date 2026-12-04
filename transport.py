@@ -122,6 +122,16 @@ cloud = config['boundary_condition'].getboolean('cloud')
 irradiation = config['boundary_condition'].getboolean('irradiation')
 y_atm_fixed = config['boundary_condition'].getboolean('y_atm_fixed')
 z_atm_fixed = config['boundary_condition'].getboolean('z_atm_fixed')
+# [aflepb-tc26 port] same keys as evolution.py; transport's own `atm` must convert the same way for its Jacobian
+atm_s_convert = config['boundary_condition'].getboolean('atm_s_convert', fallback=False)
+atm_match_p_lo_bar = float(config['boundary_condition'].get('atm_match_p_lo_bar', 10))
+atm_match_p_hi_bar = float(config['boundary_condition'].get('atm_match_p_hi_bar', 30))
+atm_eos_table_dir = config['boundary_condition'].get('atm_eos_table_dir', 'atmospheres/coolTLusty_eos')
+if BC_atm == 'tc26':
+    # the tc26 sheets' Z axis is the mass fraction Z = f c / (1 + f c) of the metallicity factor f (as evolution.py)
+    _fz_bc = float(config['boundary_condition']['Z_atm'])
+    _c_bc = const.Z_SOLAR_CHEN23 / (1.0 - const.Z_SOLAR_CHEN23)
+    Z_atm_bc = _fz_bc * _c_bc / (1.0 + _fz_bc * _c_bc)
 T_eq = float(config['boundary_condition']['T_eq'])
 bond_albedo = float(config['boundary_condition']['bond_albedo'])
 rock_gray_kappa_ir = float(config['boundary_condition'].get('rock_gray_kappa_ir', 1e-3))
@@ -483,6 +493,10 @@ atm = atm_bc.create_atm(
     T_eq=T_eq, bond_albedo=bond_albedo,
     rock_gray_kappa_ir=rock_gray_kappa_ir,
     rock_gray_p_match=rock_gray_p_match,
+    s_convert=atm_s_convert, eos_table_dir=atm_eos_table_dir,
+    tc26_sheet_dir=atm_bc.tc26_sheet_dir_from_bc(config['boundary_condition']),
+    tc26_interp=atm_bc.tc26_interp_from_bc(config['boundary_condition']),
+    **atm_bc.tc26_axes_from_bc(config['boundary_condition']),
 )
 
 def get_Lambda_cond_water(rho_val, T_val):
@@ -1158,8 +1172,8 @@ def update_SYZ(
     mfrac_b = m_b / m_b[0]
     inner_z_diff_mask_b = mfrac_b < z_diff_inner_mfrac
 
-    pbase1 = 10  # bars
-    pbase2 = 30  # bars
+    pbase1 = atm_match_p_lo_bar  # bars (default 10)
+    pbase2 = atm_match_p_hi_bar  # bars (default 30)
     cond = ((P >= pbase1 * 1e6) & (P <= pbase2 * 1e6))
 
     # atmosphere boundary condition expect single values for Y, Z at the atmosphere
@@ -1169,6 +1183,28 @@ def update_SYZ(
     Z_atm = np.mean(Zold[cond]) if not z_atm_fixed else Z_atm_bc
 
     Y_prime = Y_atm/(1 - Z_atm)
+
+    if atm_s_convert and BC_atm == 'tc26':
+        # [aflepb-tc26 port] atm_s_convert: the sheets' own entropy of the window state (same cells, same Y rule as
+        # evolution.py's _bc_sheet_entropy), for the dT_int/dY derivative below; and the chain-rule
+        # factor that turns the sheet's dT_int/dS_sheet into dT_int/dS_mixture for the Jacobian,
+        #   dT_int/dS_mix = dT_int/dS_sheet * (dS_sheet/dlnT)_P / (dS_mix/dlnT)_P ,
+        # both derivatives at fixed P on the window cells (the mixture one by central FD on the
+        # interior EOS's T(S, P) at the cells' own Y, Z, f_rock).
+        _bc_sel = cond if len(Sold[cond]) > 0 else slice(0, 1)
+        _bc_lgp, _bc_lgt = np.log10(P[_bc_sel]), np.log10(T[_bc_sel])
+        _bc_y = Y_atm if y_atm_fixed else Y_prime
+        S_atm = float(np.mean(atm.sheet_entropy(_bc_lgp, _bc_lgt, _bc_y)))
+        _bc_ds = 0.05
+        _bc_lgt_hi = mixtures_eos.get_logt_sp(Sold[_bc_sel] + _bc_ds, _bc_lgp, Yold[_bc_sel], Zold[_bc_sel],
+                                              _zr=f_rock_old[_bc_sel])
+        _bc_lgt_lo = mixtures_eos.get_logt_sp(Sold[_bc_sel] - _bc_ds, _bc_lgp, Yold[_bc_sel], Zold[_bc_sel],
+                                              _zr=f_rock_old[_bc_sel])
+        _bc_dsdlnt_mix = 2.0 * _bc_ds / (np.log(10.0) * (np.asarray(_bc_lgt_hi) - np.asarray(_bc_lgt_lo)))
+        _bc_dsdlnt_sheet = atm.sheet_dsdlnt(_bc_lgp, _bc_lgt, _bc_y)
+        atm_s_convert_jac = float(np.mean(_bc_dsdlnt_sheet) / np.mean(_bc_dsdlnt_mix))
+    else:
+        atm_s_convert_jac = 1.0
 
     # 1) Evaluate boundary-condition derivatives based on user-specified BC_atm.
     # For non-bare BCs this is dTint/dS, dTint/dY, dTint/dZ.
@@ -1228,6 +1264,13 @@ def update_SYZ(
         else:  # both fixed
             dTint_dY = 0.0
             dTint_dZ = 0.0
+
+    elif BC_atm == 'tc26':
+        # sheets at Y' of the H-He subsystem (Y_atm when fixed, else Y/(1 - Z)) and the Z mass fraction
+        _yp_bc = Y_atm if y_atm_fixed else Y_prime
+        dTdS = atm.get_dtintds(np.log10(g), T_int, _yp_bc, Z_atm)
+        dTint_dY = 0.0 if y_atm_fixed else atm.get_dtintdy(S_atm, np.log10(g), _yp_bc, Z_atm)
+        dTint_dZ = 0.0 if z_atm_fixed else atm.get_dtintdz(S_atm, np.log10(g), _yp_bc, Z_atm)
 
     elif BC_atm == 'm21':
 
@@ -1379,6 +1422,8 @@ def update_SYZ(
     # from a table-edge lookup would poison the sparse solve and abort the
     # run.  Dropping the term degrades Newton conditioning, never the
     # converged solution.
+    if atm_s_convert and BC_atm == 'tc26' and np.isfinite(atm_s_convert_jac):
+        dTdS = dTdS * atm_s_convert_jac
     if not np.isfinite(dTdS):
         logger.warning("Non-finite dTdS from BC '%s'; zeroing surface J term.", BC_atm)
         dTdS = 0.0
